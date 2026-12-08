@@ -914,6 +914,9 @@ func main() {
 	http.HandleFunc("/api/blob", handleBlobAPI)
 	// B6: مسار القائمة التي تعتمد عليها لوحة الخزنة ونافذة الحالة في لوحة التحكم (كان يُرجع 404 صامتاً)
 	http.HandleFunc("/api/blob/list", handleBlobListAPI)
+	http.HandleFunc("/api/location/archive/save", handleLocationArchiveSaveAPI)
+	http.HandleFunc("/api/location/archive/list", handleLocationArchiveListAPI)
+	http.HandleFunc("/api/location/archive/points", handleLocationArchivePointsAPI)
 	http.HandleFunc("/api/blob/status", handleBlobStatusAPI)
 	// B45 — إدارة Upstash من واجهة المتحكم: حالة + اختبار + حفظ + مزامنة
 	http.HandleFunc("/api/cloud/status", handleCloudAPI)
@@ -1958,4 +1961,161 @@ func handleBlobListAPI(w http.ResponseWriter, r *http.Request) {
 		out = []*BlobItem{}
 	}
 	json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "items": out})
+}// B58: POST /api/location/archive/save — 保存位置归档到服务器存储
+// 接收来自控制器的位置点数据，存储为blob以便持久化
+func handleLocationArchiveSaveAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeStateJSONError(w, http.StatusMethodNotAllowed, "仅支持POST方法")
+		return
+	}
+	deviceID := strings.TrimSpace(r.URL.Query().Get("deviceId"))
+	if deviceID == "" {
+		// 尝试从body获取
+		var reqBody struct {
+			DeviceID string `json:"deviceId"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		json.Unmarshal(body, &reqBody)
+		deviceID = strings.TrimSpace(reqBody.DeviceID)
+	}
+	if deviceID == "" {
+		writeStateJSONError(w, http.StatusBadRequest, "deviceId参数必需")
+		return
+	}
+	
+	var req struct {
+		Name     string          `json:"name"`
+		Since    int64           `json:"since"`
+		Until    int64           `json:"until"`
+		Points   json.RawMessage `json:"points"`
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeStateJSONError(w, http.StatusBadRequest, "读取请求体失败")
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeStateJSONError(w, http.StatusBadRequest, "解析JSON失败: "+err.Error())
+		return
+	}
+	
+	// 构建归档名称
+	archiveName := req.Name
+	if archiveName == "" {
+		archiveName = fmt.Sprintf("location_archive_%d", time.Now().Unix())
+	}
+	
+	// 存储到blob store
+	kind := "location_archive"
+	sha := fmt.Sprintf("%x", sha256.Sum256(body))
+	item := &BlobItem{
+		Name:   archiveName + ".json",
+		Kind:   kind,
+		Sha256: sha,
+		Size:   int64(len(body)),
+		Ts:     time.Now().UnixMilli(),
+		Data:   body,
+	}
+	
+	blobMu.Lock()
+	if blobData[deviceID] == nil {
+		blobData[deviceID] = map[string]map[string]*BlobItem{}
+	}
+	if blobData[deviceID][kind] == nil {
+		blobData[deviceID][kind] = map[string]*BlobItem{}
+	}
+	blobData[deviceID][kind][item.Name] = item
+	blobTrack(deviceID, item, blobData[deviceID][kind][item.Name])
+	blobMu.Unlock()
+	
+	// 保存索引
+	saveBlobIndexLocked()
+	
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":      true,
+		"name":    item.Name,
+		"sha256":  sha,
+		"size":    item.Size,
+		"storedAt": item.Ts,
+	})
 }
+
+// B58: GET /api/location/archive/list?deviceId= — 列出位置归档
+func handleLocationArchiveListAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeStateJSONError(w, http.StatusMethodNotAllowed, "仅支持GET方法")
+		return
+	}
+	deviceID := strings.TrimSpace(r.URL.Query().Get("deviceId"))
+	if deviceID == "" {
+		writeStateJSONError(w, http.StatusBadRequest, "deviceId参数必需")
+		return
+	}
+	
+	kind := "location_archive"
+	blobMu.RLock()
+	var out []*BlobItem
+	if items, ok := blobData[deviceID][kind]; ok {
+		for _, it := range items {
+			out = append(out, it)
+		}
+	}
+	blobMu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Ts > out[j].Ts }) // 最新优先
+	w.Header().Set("Content-Type", "application/json")
+	if out == nil {
+		out = []*BlobItem{}
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "items": out})
+}
+
+// B58: GET /api/location/archive/points?deviceId=&name= — 获取特定归档的位置点
+func handleLocationArchivePointsAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeStateJSONError(w, http.StatusMethodNotAllowed, "仅支持GET方法")
+		return
+	}
+	deviceID := strings.TrimSpace(r.URL.Query().Get("deviceId"))
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if deviceID == "" || name == "" {
+		writeStateJSONError(w, http.StatusBadRequest, "deviceId和name参数必需")
+		return
+	}
+	
+	kind := "location_archive"
+	blobMu.RLock()
+	item, ok := blobData[deviceID][kind][name]
+	blobMu.RUnlock()
+	
+	if !ok || item == nil {
+		writeStateJSONError(w, http.StatusNotFound, "归档未找到")
+		return
+	}
+	
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(item.Data)
+}
+

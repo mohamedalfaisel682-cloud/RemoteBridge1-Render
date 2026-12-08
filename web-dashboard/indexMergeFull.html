@@ -1357,7 +1357,7 @@
                     RBstudio <span class="text-[9px] uppercase font-bold text-emerald-300 bg-emerald-950/80 border border-emerald-500/30 px-1.5 py-0.5 rounded-full">Pro</span>
                 </h1>
                 <p class="text-[10px] text-slate-400 hidden sm:block">جسر الربط والمتابعة المباشر عبر WebRTC</p>
-                <p id="web-host-version" class="text-[9px] text-slate-500 font-mono leading-tight" title="إصدار تطبيق المضيف المسجل">version 1.5.3</p>
+                <p id="web-host-version" class="text-[9px] text-slate-500 font-mono leading-tight" title="إصدار تطبيق المضيف المسجل">version 1.1.4</p>
                 <!-- B43 — زر تبديل لغة الواجهة (AR/EN) أسفل رقم الإصدار مباشرةً -->
                 <button id="rb-lang-toggle" type="button" data-rb-no-i18n onclick="rbToggleLanguage()"
                         class="rb-lang-btn mt-1" title="تبديل لغة الواجهة / Switch language"
@@ -1659,7 +1659,7 @@
         const PRESETS = {
             origin: deriveOriginServerUrl(),
             local: "ws://localhost:10000/ws",
-            render: "wss://remotebridge1.onrender.com/ws",
+            render: "wss://remotebridge1-render.onrender.com/ws",
             fly: "wss://my-ai-bridge-app.fly.dev/ws"
         };
 
@@ -1752,7 +1752,7 @@
         }
 
         const LEGACY_CLOUD_DEFAULTS = [
-            'wss://remotebridge1.onrender.com/ws',
+            'wss://remotebridge1-render.onrender.com/ws',
             'wss://remotebridge.onrender.com/ws',
             'wss://my-ai-bridge-app.fly.dev/ws'
         ];
@@ -1789,7 +1789,7 @@
         function updateWebVersionLine() {
             const el = document.getElementById('web-host-version');
             if (!el) return;
-            const ver = String(appConfig.hostVersion || '').trim() || '1.5.3';
+            const ver = String(appConfig.hostVersion || '').trim() || '1.1.4';
             const stamp = String(appConfig.hostBuildStamp || '').trim();
             el.textContent = 'version ' + ver + (stamp ? ' • ' + stamp : '');
         }
@@ -2547,6 +2547,15 @@
             try { autoConnectBestHost(); } catch (_) {}
         }
 
+        function removeSavedHost(deviceId) {
+            try {
+                if (savedHosts && typeof savedHosts.delete === 'function') savedHosts.delete(deviceId);
+                if (serverDataPresence) delete serverDataPresence[deviceId];
+                if (serverDataProbeTs) delete serverDataProbeTs[deviceId];
+                try { localStorage.setItem('remotebridge_saved_hosts_v1', JSON.stringify([...savedHosts.values()])); } catch (_) {}
+                renderHostList();
+            } catch (_) {}
+        }
         function renderHostList() {
             const listEl = document.getElementById("hosts-list");
             if (!listEl) return;
@@ -2619,6 +2628,7 @@
                     </div>
                     <div class="flex flex-col items-end gap-1">
                         <div class="flex items-center gap-1 ${battText ? '' : 'hidden'}">${battText}</div>
+                        ${!isOnline && !seenOnServer ? `<button onclick="event.stopPropagation(); removeSavedHost('${deviceId}')" class="text-slate-500 hover:text-rose-400 text-xs px-1.5 py-0.5 rounded-md hover:bg-slate-900/80 transition" title="إزالة الجهاز من القائمة — الجهاز غير النشط ولا يحتوي بيانات">✕</button>` : ''}
                     </div>
                 </div>`;
             };
@@ -8653,8 +8663,8 @@ async function pullHostContent(o) {
         let settingsSubOpen = false;
         // B50 — وضع دمج تبويبات الإعدادات داخل اللوحة الرئيسية (نقرة ثانية على «الإعدادات»)
         let settingsMerged = false;
-        function renderHardware3DView() {
-            const panel = document.getElementById('panel-content');
+        function renderHardware3DView(containerId) {
+            const panel = document.getElementById(containerId || 'panel-content');
             if (!panel) return;
             panel.innerHTML = `
                 <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center pb-3 mb-3 border-b border-slate-800 gap-2">
@@ -8672,9 +8682,12 @@ async function pullHostContent(o) {
                     </div>
                 </div>
 
-                <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                    <div class="bg-slate-900/60 border border-teal-500/30 rounded-2xl p-3">
-                        <p class="text-[11px] font-bold text-teal-300 mb-1.5">🧭 محاكاة 3D تفاعلية للهاتف على Canvas</p>
+                <div class="rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
+                    <div class="flex items-center gap-1 mb-2" id="rb-hw3d-tabbar">
+                        <button onclick="rbHw3dSetTab('sim')" class="px-2 py-1 rounded-md bg-teal-900/60 hover:bg-teal-800 text-teal-200 text-[10px] font-bold transition">🧭 محاكاة 3D</button>
+                        <button onclick="rbHw3dSetTab('cards')" class="px-2 py-1 rounded-md bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[10px] font-bold transition">العتاد المباشر للخدمات والنشاط</button>
+                    </div>
+                    <div id="rb-hw3d-tab-sim">
                         <div class="relative w-full h-[300px] rounded-xl overflow-hidden border border-slate-700 bg-slate-950">
                             <canvas id="rb-hw3d-canvas" class="w-full h-full" style="width:100%;height:100%;display:block;touch-action:none"></canvas>
                             <div id="rb-hw3d-overlay" class="absolute inset-0 pointer-events-none"></div>
@@ -8687,49 +8700,76 @@ async function pullHostContent(o) {
                             <button onclick="rbHw3dReset()" class="px-2 py-1 rounded-md bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[10px] font-bold transition">🔄 إعادة ضبط</button>
                         </div>
                     </div>
-                </div>
-
-                <div class="mt-3 bg-slate-900/60 border border-slate-800 rounded-2xl p-3">
-                    <div class="flex items-center justify-between gap-2 mb-1.5">
-                        <span class="flex items-center gap-2 text-sm font-bold text-sky-300">⚡ بطاقات العتاد والخدمات (الشارات المنقولة من التحكم المتقدم)</span>
-                        <span class="text-[10px] text-slate-500">الأحدث أولاً — تحديث لحظي</span>
-                    </div>
-                    <div id="rb-hw-cards" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 mb-3">${rbHardwareCardsHtml()}</div>
-                    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                        <div class="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5">
-                            <p class="text-[11px] font-bold text-sky-300 mb-1.5">⚡ أوامر قراءة سريعة</p>
-                            <div class="grid grid-cols-2 gap-1.5">
-                                <button onclick="sendRPCCommand('device_info'); showToast('جارٍ جلب بيانات الجهاز…','info')" class="p-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200 transition">📱 بيانات الجهاز</button>
-                                <button onclick="sendRPCCommand('activity_stats'); showToast('جارٍ جلب نشاط العتاد…','info')" class="p-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200 transition">📈 نشاط العتاد</button>
-                                <button onclick="sendRPCCommand('notifications_list'); showToast('جارٍ جلب الإشعارات…','info')" class="p-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200 transition">🔔 إشعارات الهاتف</button>
-                                <button onclick="sendRPCCommand('locations_get', { limit: 200 }); showToast('جارٍ جلب نقاط الموقع…','info')" class="p-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200 transition">📍 نقاط الموقع</button>
+                    <div id="rb-hw3d-tab-cards" style="display:none">
+                        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-3">
+                            <div class="flex items-center justify-between gap-2 mb-1.5">
+                                <p class="text-[11px] font-bold text-sky-300 mb-1.5">العتاد المباشر للخدمات والنشاط</p>
+                                <span class="text-[10px] text-slate-500">الأحدث أولاً — تحديث لحظي</span>
+                            </div>
+                            <div id="rb-hw-cards" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 mb-3">${rbHardwareCardsHtml()}</div>
+                            <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                                <div class="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5">
+                                    <p class="text-[11px] font-bold text-sky-300 mb-1.5">⚡ أوامر قراءة سريعة</p>
+                                    <div class="grid grid-cols-2 gap-1.5">
+                                        <button onclick="sendRPCCommand('device_info'); showToast('جارٍ جلب بيانات الجهاز…','info')" class="p-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200 transition">📱 بيانات الجهاز</button>
+                                        <button onclick="sendRPCCommand('activity_stats'); showToast('جارٍ جلب نشاط العتاد…','info')" class="p-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200 transition">📈 نشاط العتاد</button>
+                                        <button onclick="sendRPCCommand('notifications_list'); showToast('جارٍ جلب الإشعارات…','info')" class="p-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200 transition">🔔 إشعارات الهاتف</button>
+                                        <button onclick="sendRPCCommand('locations_get', { limit: 200 }); showToast('جارٍ جلب نقاط الموقع…','info')" class="p-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200 transition">📍 نقاط الموقع</button>
+                                    </div>
+                                </div>
+                                <div class="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5">
+                                    <p class="text-[11px] font-bold text-rose-300 mb-1.5">🎛️ تبديل خدمات النظام (يتطلب جذراً أو صلاحية نظام)</p>
+                                    <div class="space-y-1.5">
+                                        ${[['wifi', '📡 Wi-Fi'], ['data', '🌐 بيانات الجوال'], ['bluetooth', '🔵 البلوتوث'], ['airplane', '✈️ وضع الطيران'], ['gps', '📍 GPS']].map(([f, lab]) => `
+                                            <div class="flex items-center justify-between gap-1.5 p-1.5 rounded-lg bg-slate-950/70 border border-slate-800">
+                                                <span class="text-[10px] font-bold text-slate-300">${lab}</span>
+                                                <span class="flex gap-1">
+                                                    <button onclick="rbHwToggle('${f}', true)" class="px-2 py-0.5 rounded-md bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700/60 text-emerald-300 text-[9.5px] font-bold transition">تشغيل</button>
+                                                    <button onclick="rbHwToggle('${f}', false)" class="px-2 py-0.5 rounded-md bg-rose-950/80 hover:bg-rose-900 border border-rose-700/60 text-rose-300 text-[9.5px] font-bold transition">إيقاف</button>
+                                                </span>
+                                            </div>`).join('')} 
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="mt-3 bg-slate-900/60 border border-slate-800 rounded-xl p-2.5">
+                                <div class="flex items-center justify-between gap-2 mb-1.5">
+                                    <p class="text-[11px] font-bold text-amber-300">🕘 سجل تغييرات العتاد والخدمات (<span id="rb-hw-count">${rbHardwareEvents.length}</span>)</p>
+                                    <span class="text-[9px] text-slate-500">الأحدث أولاً — اضبط أولوية كل تصنيف من الأزرار</span>
+                                </div>
+                                <div id="rb-hw-events" class="space-y-1.5 max-h-[42vh] overflow-y-auto custom-scrollbar pr-1">${rbHardwareEventsHtml()}</div>
                             </div>
                         </div>
-                        <div class="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5">
-                            <p class="text-[11px] font-bold text-rose-300 mb-1.5">🎛️ تبديل خدمات النظام (يتطلب جذراً أو صلاحية نظام)</p>
-                            <div class="space-y-1.5">
-                                ${[['wifi', '📡 Wi-Fi'], ['data', '🌐 بيانات الجوال'], ['bluetooth', '🔵 البلوتوث'], ['airplane', '✈️ وضع الطيران'], ['gps', '📍 GPS']].map(([f, lab]) => `
-                                    <div class="flex items-center justify-between gap-1.5 p-1.5 rounded-lg bg-slate-950/70 border border-slate-800">
-                                        <span class="text-[10px] font-bold text-slate-300">${lab}</span>
-                                        <span class="flex gap-1">
-                                            <button onclick="rbHwToggle('${f}', true)" class="px-2 py-0.5 rounded-md bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700/60 text-emerald-300 text-[9.5px] font-bold transition">تشغيل</button>
-                                            <button onclick="rbHwToggle('${f}', false)" class="px-2 py-0.5 rounded-md bg-rose-950/80 hover:bg-rose-900 border border-rose-700/60 text-rose-300 text-[9.5px] font-bold transition">إيقاف</button>
-                                        </span>
-                                    </div>`).join('')}
-                            </div>
-                        </div>
-                    </div>
-                    <div class="mt-3 bg-slate-900/60 border border-slate-800 rounded-xl p-2.5">
-                        <div class="flex items-center justify-between gap-2 mb-1.5">
-                            <p class="text-[11px] font-bold text-amber-300">🕘 سجل تغييرات العتاد والخدمات (<span id="rb-hw-count">${rbHardwareEvents.length}</span>)</p>
-                            <span class="text-[9px] text-slate-500">الأحدث أولاً — اضبط أولوية كل تصنيف من الأزرار</span>
-                        </div>
-                        <div id="rb-hw-events" class="space-y-1.5 max-h-[42vh] overflow-y-auto custom-scrollbar pr-1">${rbHardwareEventsHtml()}</div>
                     </div>
                 </div>
             `;
             setTimeout(() => { try { rbRequestHardwareStatus(); } catch (_) {} }, 180);
             setTimeout(() => { try { rbRequestForegroundApp(); } catch (_) {} }, 260);
+        }
+
+        // ——— فتح/إغلاق نافذة ملء الشاشة لواجهة العتاد التفاعلي 3D (مع تبويبات المحاكاة والبطاقات) ———
+        function openHardware3DWindow() {
+            let m = document.getElementById('rb-hw3d-modal-root');
+            if (!m) {
+                m = document.createElement('div');
+                m.id = 'rb-hw3d-modal-root';
+                m.className = 'fixed inset-0 z-[130] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-3';
+                m.innerHTML = `
+                    <div class="w-full max-w-5xl bg-slate-900 border border-slate-700 rounded-2xl p-3 shadow-2xl">
+                        <div class="flex items-center justify-between mb-2 gap-2">
+                            <h3 class="text-sm font-bold text-teal-300">🧭 واجهة العتاد التفاعلي 3D — ملء الشاشة</h3>
+                            <button onclick="closeHardware3DWindow()" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+                        </div>
+                        <div id="rb-hw3d-fs-body"></div>
+                    </div>`;
+                document.body.appendChild(m);
+            }
+            renderHardware3DView('rb-hw3d-fs-body');
+        }
+
+        function closeHardware3DWindow() {
+            const m = document.getElementById('rb-hw3d-modal-root');
+            if (m) { try { m.remove(); } catch (_) {} }
         }
 
         // ——— B58 — واجهة العتاد التفاعلي 3D للعتاد المباشر (Canvas) ———
@@ -8827,6 +8867,15 @@ async function pullHostContent(o) {
             rbHw3dTiltX = 0.12;
             rbHw3dTiltY = -0.18;
             try { rbHw3dDraw(); } catch (_) {}
+        }
+
+        function rbHw3dSetTab(t) {
+            try {
+                const sim = document.getElementById('rb-hw3d-tab-sim');
+                const cards = document.getElementById('rb-hw3d-tab-cards');
+                if (sim) sim.style.display = (t === 'sim') ? 'block' : 'none';
+                if (cards) cards.style.display = (t === 'cards') ? 'block' : 'none';
+            } catch (_) {}
         }
 
         function rbHw3dPointerDown(e) {
@@ -9841,14 +9890,24 @@ async function pullHostContent(o) {
                 </div>
 
                 <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 md:gap-4 mb-4">
-                    <!-- B13 — بطاقة الموقع مستقلة بمعاينة نظيفة وقابلة للنقر نحو الخريطة التفاعلية -->
-                    <div class="rb-card-in rb-card-lift bg-slate-900/80 cursor-pointer p-4 rounded-xl border border-teal-500/25 hover:border-teal-500/50 flex items-center gap-3 select-none" onclick="openLocationMapView()" title="انقر لفتح الخريطة التفاعلية الحقيقية (قمر صناعي + خط سير وشوارع)">
-                        <div class="w-12 h-12 rounded-xl bg-teal-500/10 border border-teal-500/30 flex items-center justify-center text-2xl shrink-0">🗺️</div>
-                        <div class="min-w-0">
-                            <p class="text-[11px] text-slate-400 font-medium">الموقع</p>
-                            <p class="text-sm md:text-lg font-bold text-teal-200 truncate">خريطة تفاعلية</p>
-                            <p class="text-[10px] text-slate-500 truncate">قمر صناعي + شوارع ← انقر للعرض</p>
+                    <!-- B13 — شريحة الموقع مقسمة الى نصفين: نصف للموقع والخريطة التفاعلية الحالية / نصف رمز لواجهة العتاد التفاعلي 3D -->
+                    <div class="rb-card-in rb-card-lift bg-slate-900/80 p-4 rounded-xl border border-teal-500/25 hover:border-teal-500/50 grid grid-cols-1 md:grid-cols-2 gap-3 select-none">
+                        <div class="flex items-center gap-3 cursor-pointer select-none" onclick="openLocationMapView()" title="انقر لفتح الخريطة التفاعلية الحقيقية (قمر صناعي + خط سير وشوارع)">
+                            <div class="w-12 h-12 rounded-xl bg-teal-500/10 border border-teal-500/30 flex items-center justify-center text-2xl shrink-0">🗺️</div>
+                            <div class="min-w-0">
+                                <p class="text-[11px] text-slate-400 font-medium">الموقع</p>
+                                <p class="text-sm md:text-lg font-bold text-teal-200 truncate">خريطة تفاعلية</p>
+                                <p class="text-[10px] text-slate-500 truncate">قمر صناعي + شوارق ← انقر للعرض</p>
+                            </div>
                         </div>
+                        <button onclick="openHardware3DWindow()" class="flex items-center gap-3 text-start rounded-xl p-3 bg-slate-900/70 border border-slate-700/70 hover:border-teal-500/50 transition" title="عرض واجهة العتاد التفاعلي 3D (محاكاة الهاتف + بطاقات الخدمات)">
+                            <div class="w-12 h-12 rounded-xl bg-teal-500/10 border border-teal-500/30 flex items-center justify-center text-2xl shrink-0">🧭</div>
+                            <div class="min-w-0">
+                                <p class="text-[11px] text-slate-400 font-medium">العتاد التفاعلي 3D</p>
+                                <p class="text-sm md:text-base font-bold text-teal-200">عرض التحكم بالعتاد</p>
+                                <p class="text-[10px] text-slate-500">انقر لفتح نافذة المحاكاة والبطاقات</p>
+                            </div>
+                        </button>
                     </div>
                     <!-- B50 — بطاقة «منذ»: المدة بصيغة 00:00:00 مع «يوم/day» بعد 24 ساعة، دون أيقونة ساعة -->
                     <div class="rb-card-in rb-card-lift bg-slate-900/80 p-4 rounded-xl border border-amber-500/25 flex items-center gap-3">
