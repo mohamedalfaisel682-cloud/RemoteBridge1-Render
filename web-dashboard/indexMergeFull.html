@@ -129,6 +129,62 @@
             justify-content: center;
             padding: 12px;
         }
+        /* ===== Window Controls: close / refresh / minimize ===== */
+        .win-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 8px 12px;
+            border-bottom: 1px solid rgba(51,65,85,0.8);
+            background: rgba(15,23,42,0.9);
+            flex-shrink: 0;
+        }
+        .win-title {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .win-title h3 {
+            margin: 0;
+            font-size: 13px;
+            font-weight: 700;
+            color: #e2e8f0;
+        }
+        .win-title .win-sub {
+            font-size: 10px;
+            color: #94a3b8;
+            font-weight: 400;
+        }
+        .win-controls {
+            display: flex;
+            gap: 6px;
+        }
+        .win-btn {
+            width: 28px;
+            height: 28px;
+            border-radius: 8px;
+            border: none;
+            background: rgba(51,65,85,0.6);
+            color: #cbd5e1;
+            font-size: 14px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.2s;
+            flex-shrink: 0;
+        }
+        .win-btn:hover { background: rgba(51,65,85,0.9); color: #fff; }
+        .win-btn.win-close:hover { background: rgba(244,63,94,0.2); color: #fca5a5; border: 1px solid rgba(244,63,94,0.4); }
+        .win-btn.win-refresh:hover { background: rgba(59,130,246,0.2); color: #93c5fd; border: 1px solid rgba(59,130,246,0.4); }
+        .win-btn.win-minimize:hover { background: rgba(245,158,11,0.2); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }
+        .win-body {
+            flex: 1;
+            overflow-y: auto;
+            padding: 10px;
+        }
+        .win-body.minimized { display: none; }
+    
         .chat-window {
             width: 100%;
             max-width: 640px;
@@ -8688,7 +8744,7 @@ async function pullHostContent(o) {
                         <button onclick="rbHw3dSetTab('cards')" class="px-2 py-1 rounded-md bg-slate-950/80 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[10px] font-bold transition">العتاد المباشر للخدمات والنشاط</button>
                     </div>
                     <div id="rb-hw3d-tab-sim">
-                        <div class="relative w-full h-[300px] rounded-xl overflow-hidden border border-slate-700 bg-slate-950">
+                        <div class="relative w-full h-[300px] sm:h-[350px] md:h-[400px] rounded-xl overflow-hidden border border-slate-700 bg-slate-950">
                             <canvas id="rb-hw3d-canvas" class="w-full h-full" style="width:100%;height:100%;display:block;touch-action:none"></canvas>
                             <div id="rb-hw3d-overlay" class="absolute inset-0 pointer-events-none"></div>
                         </div>
@@ -8743,7 +8799,14 @@ async function pullHostContent(o) {
                     </div>
                 </div>
             `;
-            setTimeout(() => { try { rbRequestHardwareStatus(); } catch (_) {} }, 180);
+            // تهيئة الـ Canvas وبدء حلقة الرسم
+            setTimeout(() => {
+                try { rbHw3dResize(); } catch (_) {}
+                try { rbHw3dBindCanvas(); } catch (_) {}
+                try { rbHw3dLoop(); } catch (_) {}
+                try { rbHw3dRenderOverlay(); } catch (_) {}
+                try { rbRequestHardwareStatus(); } catch (_) {}
+            }, 100);
             setTimeout(() => { try { rbRequestForegroundApp(); } catch (_) {} }, 260);
         }
 
@@ -8753,23 +8816,25 @@ async function pullHostContent(o) {
             if (!m) {
                 m = document.createElement('div');
                 m.id = 'rb-hw3d-modal-root';
-                m.className = 'fixed inset-0 z-[130] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-3';
+                m.className = 'fixed inset-0 z-[130] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4';
                 m.innerHTML = `
-                    <div class="w-full max-w-5xl bg-slate-900 border border-slate-700 rounded-2xl p-3 shadow-2xl">
-                        <div class="flex items-center justify-between mb-2 gap-2">
+                    <div class="w-full max-w-5xl h-[90vh] sm:h-[95vh] bg-slate-900 border border-slate-700 rounded-2xl flex flex-col shadow-2xl overflow-hidden">
+                        <div class="flex items-center justify-between mb-2 gap-2 p-2 border-b border-slate-700 shrink-0">
                             <h3 class="text-sm font-bold text-teal-300">🧭 واجهة العتاد التفاعلي 3D — ملء الشاشة</h3>
-                            <button onclick="closeHardware3DWindow()" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+                            <button onclick="closeHardware3DWindow()" class="text-slate-400 hover:text-white text-lg px-2 py-1 rounded-lg hover:bg-slate-800 transition">✕</button>
                         </div>
-                        <div id="rb-hw3d-fs-body"></div>
+                        <div id="rb-hw3d-fs-body" class="flex-1 overflow-auto p-2 sm:p-4"></div>
                     </div>`;
                 document.body.appendChild(m);
+            } else {
+                m.classList.remove('hidden');
             }
             renderHardware3DView('rb-hw3d-fs-body');
         }
 
         function closeHardware3DWindow() {
             const m = document.getElementById('rb-hw3d-modal-root');
-            if (m) { try { m.remove(); } catch (_) {} }
+            if (m) { m.classList.add('hidden'); }
         }
 
         // ——— B58 — واجهة العتاد التفاعلي 3D للعتاد المباشر (Canvas) ———
@@ -8786,7 +8851,10 @@ async function pullHostContent(o) {
             if (!c) return;
             const wrap = c.parentElement;
             if (!wrap) return;
+            const style = getComputedStyle(wrap);
+            if (style.display === 'none' || style.visibility === 'hidden') return;
             const r = wrap.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) return;
             rbHw3dW = Math.max(140, Math.round(r.width));
             rbHw3dH = Math.max(180, Math.round(r.height));
             c.width = rbHw3dW * 2;
@@ -8849,6 +8917,7 @@ async function pullHostContent(o) {
 
         function rbHw3dLoop() {
             try { rbHw3dDraw(); } catch (_) {}
+            try { rbHw3dRenderOverlay(); } catch (_) {}
             try { rbHw3dTimer = requestAnimationFrame(rbHw3dLoop); } catch (_) {}
         }
 
@@ -8875,6 +8944,13 @@ async function pullHostContent(o) {
                 const cards = document.getElementById('rb-hw3d-tab-cards');
                 if (sim) sim.style.display = (t === 'sim') ? 'block' : 'none';
                 if (cards) cards.style.display = (t === 'cards') ? 'block' : 'none';
+                if (t === 'sim') {
+                    setTimeout(() => {
+                        try { rbHw3dResize(); } catch (_) {}
+                        try { rbHw3dDraw(); } catch (_) {}
+                        try { rbHw3dRenderOverlay(); } catch (_) {}
+                    }, 50);
+                }
             } catch (_) {}
         }
 
@@ -8950,6 +9026,12 @@ async function pullHostContent(o) {
                 c.addEventListener('pointerup', rbHw3dPointerUp);
                 c.addEventListener('pointerleave', rbHw3dPointerUp);
             } catch (_) {}
+            if (!c._ro) {
+                c._ro = new ResizeObserver(() => {
+                    try { rbHw3dResize(); } catch (_) {}
+                });
+                c._ro.observe(c.parentElement);
+            }
         }
         function switchTab(tab) {
             // B49 — حُذفت قائمة الإشعارات؛ أي نداء قديم يفتح المركز الوحيد مباشرة
@@ -9038,6 +9120,7 @@ async function pullHostContent(o) {
                 renderCommandsView();
             } else if (tab === 'hardware3d') {
                 renderHardware3DView();
+                setTimeout(() => { try { rbHw3dSetTab('sim'); } catch (_) {} }, 50);
             } else if (tab === 'stats') {
                 renderStatsView();
                 sendRPCCommandIfConnected('activity_stats');
@@ -13024,6 +13107,14 @@ async function pullHostContent(o) {
                         <div class="space-y-3.5">
                             <div>
                                 <label class="block text-xs font-bold text-slate-300 mb-1">عنوان خادم الإشارات (Signaling Server URL):</label>
+                                <div class="mb-2">
+                                    <label class="block text-[10px] text-slate-400 mb-1">اختيار سريع:</label>
+                                    <select id="cfg-server-preset" onchange="applyServerPreset(this.value)" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500 transition">
+                                        <option value="wss://remotebridge1-render.onrender.com/ws" ${appConfig.serverUrl === 'wss://remotebridge1-render.onrender.com/ws' ? 'selected' : ''}>🌐 Render Cloud (افتراضي) — remotebridge1-render.onrender.com</option>
+                                        <option value="wss://remotebridge1.onrender.com/ws" ${appConfig.serverUrl === 'wss://remotebridge1.onrender.com/ws' ? 'selected' : ''}>🌐 Render Legacy — remotebridge1.onrender.com</option>
+                                        <option value="custom">✏️ مخصص — أدخل يدوياً</option>
+                                    </select>
+                                </div>
                                 <input type="text" id="cfg-server-url" oninput="onServerUrlEdited(this.value)" value="${appConfig.serverUrl}" placeholder="ws://<Local-IP>:10000/ws أو wss://..." class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-emerald-500 transition">
                                 <p id="cfg-active-server" class="mt-1.5 text-[10px] text-slate-500 font-mono break-all">العنوان النشط: ${activeServerUrl || PRESETS.origin || PRESETS.local || '—'}</p>
 
@@ -13035,7 +13126,7 @@ async function pullHostContent(o) {
                                         💻 محلي LAN
                                     </button>
                                     <button onclick="setPreset('render')" class="text-[10px] font-bold bg-slate-800 hover:bg-slate-700 border border-slate-700/80 px-2 py-1.5 rounded-xl text-purple-300 transition">
-                                        ☁️ Render
+                                        ☁️ Render Cloud Cloud
                                     </button>
                                     <button onclick="setPreset('fly')" class="text-[10px] font-bold bg-slate-800 hover:bg-slate-700 border border-slate-700/80 px-2 py-1.5 rounded-xl text-emerald-300 transition">
                                         🌐 Fly.io
@@ -13316,6 +13407,20 @@ async function pullHostContent(o) {
         }
 
         // تعديل العنوان يدوياً يعني اختيار النطاق اليدوي صراحةً (لا مرشحات أخرى).
+
+        // تطبيق الاختيار من القائمة المنسدلة للخادم
+        function applyServerPreset(val) {
+            const inp = document.getElementById('cfg-server-url');
+            if (!inp) return;
+            if (val === 'custom') {
+                inp.focus();
+                return;
+            }
+            inp.value = val;
+            onServerUrlEdited(val);
+            const sel = document.getElementById('cfg-server-preset');
+            if (sel) sel.value = val;
+        }
         function onServerUrlEdited(value) {
             appConfig.serverUrl = String(value || '').trim();
             appConfig.serverScope = 'MANUAL';
@@ -15439,11 +15544,19 @@ async function pullHostContent(o) {
             if (snapshotData) locationSnapshotBuffer = snapshotData;
             const el = document.getElementById('rb-location-modal');
             el.innerHTML = `
-                <div class="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-4xl shadow-2xl p-3">
+                <div class="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-4xl shadow-2xl flex flex-col h-[90vh] sm:h-[85vh]">
                     <div class="flex items-center justify-between mb-2 gap-2">
-                        <h3 class="text-sm font-bold text-teal-300">🗺️ مسار مواقع الهاتف المضيف</h3>
-                        <button onclick="closeLocationMapModal()" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+                        <div class="win-title">
+                            <h3 class="text-sm font-bold text-teal-300">🗺️ مسار مواقع الهاتف المضيف</h3>
+                            <span class="win-sub">آخر موقع مسجل / موقع مباشر — 항 المضيف النشط</span>
+                        </div>
+                        <div class="win-controls">
+                            <button onclick="closeLocationMapModal()" class="win-btn win-close" title="إغلاق نافذة الخريطة">✕</button>
+                            <button onclick="refreshLocationPoints()" class="win-btn win-refresh" title="تحديث نقاط الموقع">⟳</button>
+                            <button onclick="minimizeLocationMap()" class="win-btn win-minimize" title="تصغير نافذة الخريطة">−</button>
+                        </div>
                     </div>
+                    <div class="win-body">
                     <div class="flex flex-wrap items-center gap-1.5 mb-2">
                         <div class="flex rounded-xl overflow-hidden border border-slate-700">
                             <button id="rb-loc-tab-map" onclick="rbLocSwitchTab('map')" class="px-3 py-1.5 text-[11px] font-bold bg-teal-600 text-white">الخريطة</button>
@@ -15485,6 +15598,7 @@ async function pullHostContent(o) {
                     </div>
                     <div id="rb-loc-pane-log" class="hidden" style="max-height: 60vh; overflow-y: auto;"></div>
                     <div id="rb-loc-pane-arch" class="hidden" style="max-height: 60vh; overflow-y: auto;"></div>
+                    </div>
                 </div>`;
             el.classList.replace('hidden', 'flex');
             // B51 — الحاوية #rb-loc-map تُعاد إنشاؤها مع كل فتح، بينما كائن rbLocMap السابق
@@ -16182,7 +16296,13 @@ async function pullHostContent(o) {
 
         function closeLocationMapModal() {
             try { if (rbLocOpenTimer) { clearInterval(rbLocOpenTimer); rbLocOpenTimer = null; } } catch (_) {}
-            rbLocArchiveViewId = '';
+
+        function minimizeLocationMap() {
+            const el = document.getElementById('rb-location-modal');
+            if (!el) return;
+            const body = el.querySelector('.win-body');
+            if (body) body.classList.toggle('minimized');
+        }            rbLocArchiveViewId = '';
             const el = document.getElementById('rb-location-modal');
             if (el) el.classList.replace('flex', 'hidden');
         }
