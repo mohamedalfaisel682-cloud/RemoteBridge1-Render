@@ -10934,11 +10934,16 @@ async function pullHostContent(o) {
                 </div>
 
                 <!-- 🧭 B9 — بطاقات مصادر البث (نقرة على بطاقة غير نشطة = بدء، ونقرة على نشطة = إيقاف) -->
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-                    <button onclick="toggleScreenStream()" class="rb-stream-card ${isScreenActive ? 'rb-stream-card-on' : ''}" title="بث شاشة الهاتف المضيف مباشرة — يتطلب موافقة MediaProjection على الهاتف لحظة الطلب">
+                <div class="grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs">
+                    <button onclick="toggleScreenStream()" class="rb-stream-card ${isScreenActive ? 'rb-stream-card-on' : ''}" title="بث شاشة الهاتف المضيف مباشرة فقط — دون تحكم عن بعد — يتطلب موافقة MediaProjection على الهاتف لحظة الطلب">
                         <span class="rb-stream-ico">🖥️</span>
                         <span class="rb-stream-t">${isScreenActive ? 'بث الشاشة نشط — انقر للإيقاف' : 'بث الشاشة'}</span>
-                        <span class="rb-stream-d">يبدأ بصوت الميكروفون مفعّلاً (RBstudio)، والمشغّل يحفظ النِّسَب كاملة للفيديو (object-fit: contain)</span>
+                        <span class="rb-stream-d">بث فقط دون تحكم — يبدأ بصوت الميكروفون مفعّلاً (RBstudio)</span>
+                    </button>
+                    <button onclick="toggleScreenStreamWithControl()" class="rb-stream-card ${isScreenActive && streamState.touchControl ? 'rb-stream-card-on' : ''}" title="بث شاشة الهاتف المضيف مع التحكم المباشر بلمس الشاشة — مثل AnyDesk — يتطلب موافقة MediaProjection وإذاعة أحداث اللمس على الهاتف">
+                        <span class="rb-stream-ico">👆</span>
+                        <span class="rb-stream-t">${isScreenActive && streamState.touchControl ? 'بث وتحكم نشط — انقر للإيقاف' : 'بث وتحكم'}</span>
+                        <span class="rb-stream-d">بث + تحكم مباشر بلمس الشاشة — انقر واسحب على المشغّل للتحكم في الهاتف عن بعد</span>
                     </button>
                     <button onclick="toggleLiveCameraStream()" class="rb-stream-card ${isCamActive ? 'rb-stream-card-on' : ''}" title="بث الكاميرا الأمامية/الخلفية مباشرة عبر الربط الحي">
                         <span class="rb-stream-ico">${streamState.isFront ? '🤳' : '📷'}</span>
@@ -11610,6 +11615,133 @@ async function pullHostContent(o) {
         // 🔧 B18 — دوال الاستدعاء القديمة أصبحت بوابة موحّدة عبر الموجّه المركزي:
         // النقرة 1 = بدء | النقرة 2 على نفس الوسيلة = إيقاف | نقرة وسيلة أخرى = إيقاف الحالي ثم بدء الآخر
         function toggleScreenStream() { rbToggleStreamKind('screen'); }
+
+        // 👆 دالة جديدة: بث الشاشة مع التحكم المباشر بلمس الشاشة (مثل AnyDesk)
+        function toggleScreenStreamWithControl() {
+            // تفعيل وضع التحكم باللمس في حالة البث
+            if (streamState) {
+                streamState.touchControl = !streamState.touchControl;
+            }
+            // بدء البث إذا لم يكن نشطاً
+            if (!streamState || !streamState.active) {
+                rbToggleStreamKind('screen');
+            }
+            showToast(streamState.touchControl ? 'تم تفعيل التحكم المباشر بلمس الشاشة — انقر واسحب على المشغّل للتحكم في الهاتف' : 'تم إيقاف التحكم باللمس — البث يعمل بشكل عادي', streamState.touchControl ? 'success' : 'info');
+        }
+
+        // 👆 إرسال حدث لمس إلى الهاتف المضيف عبر RPC للتحكم المباشر
+        function sendTouchToHost(x, y, type) {
+            if (!dataChannel || dataChannel.readyState !== 'open') {
+                showToast('قناة البيانات غير مفتوحة — فعّل الربط الحي مع المضيف أولاً', 'warning');
+                return;
+            }
+            try {
+                const touchEvent = {
+                    type: 'remote_touch',
+                    action: type, // 'down', 'move', 'up', 'click'
+                    x: x,
+                    y: y,
+                    timestamp: Date.now(),
+                    source: 'web_controller'
+                };
+                dataChannel.send(JSON.stringify(touchEvent));
+            } catch (e) {
+                console.error('فشل إرسال حدث اللمس:', e);
+                showToast('فشل إرسال أمر اللمس إلى المضيف', 'error');
+            }
+        }
+
+        // 👆 إرسال أمر نقرة إلى الهاتف المضيف
+        function sendClickToHost(x, y) {
+            sendTouchToHost(x, y, 'click');
+        }
+
+        // 👆 إرسال أمر سحب إلى الهاتف المضيف
+        function sendDragToHost(startX, startY, endX, endY) {
+            sendTouchToHost(startX, startY, 'down');
+            sendTouchToHost(endX, endY, 'up');
+        }
+
+        // تفعيل التحكم باللمس على عناصر البث الحي عند توفرها
+        function rbEnableTouchControlOnStream() {
+            try {
+                const streamVideo = document.getElementById('rb-stream-video') || document.getElementById('stream-video') || document.querySelector('video[autoplay]');
+                if (!streamVideo) return;
+
+                // إزالة مستمعي الأحداث القديمة إن وجدوا
+                streamVideo.removeEventListener('mousedown', rbOnStreamMouseDown);
+                streamVideo.removeEventListener('mousemove', rbOnStreamMouseMove);
+                streamVideo.removeEventListener('mouseup', rbOnStreamMouseUp);
+                streamVideo.removeEventListener('click', rbOnStreamClick);
+
+                if (streamState && streamState.touchControl) {
+                    streamVideo.addEventListener('mousedown', rbOnStreamMouseDown);
+                    streamVideo.addEventListener('mousemove', rbOnStreamMouseMove);
+                    streamVideo.addEventListener('mouseup', rbOnStreamMouseUp);
+                    streamVideo.addEventListener('click', rbOnStreamClick);
+                    // إضافة مؤشر بصري أن التحكم نشط
+                    streamVideo.style.cursor = 'crosshair';
+                    streamVideo.title = 'التحكم المباشر نشط — انقر واسحب للتحكم في الهاتف';
+                } else {
+                    streamVideo.style.cursor = 'default';
+                    streamVideo.title = 'بث الشاشة — التحكم باللمس غير مفعل';
+                }
+            } catch (e) {
+                console.error('خطأ في تفعيل التحكم باللمس:', e);
+            }
+        }
+
+        let rbTouchStartX = 0, rbTouchStartY = 0, rbTouchIsDragging = false;
+
+        function rbOnStreamMouseDown(e) {
+            if (!streamState || !streamState.touchControl) return;
+            const rect = e.target.getBoundingClientRect();
+            const x = ((e.clientX - rect.left) / rect.width) * 100;
+            const y = ((e.clientY - rect.top) / rect.height) * 100;
+            rbTouchStartX = x;
+            rbTouchStartY = y;
+            rbTouchIsDragging = false;
+            sendTouchToHost(x, y, 'down');
+        }
+
+        function rbOnStreamMouseMove(e) {
+            if (!streamState || !streamState.touchControl || !rbTouchIsDragging && e.buttons === 0) return;
+            const rect = e.target.getBoundingClientRect();
+            const x = ((e.clientX - rect.left) / rect.width) * 100;
+            const y = ((e.clientY - rect.top) / rect.height) * 100;
+            if (!rbTouchIsDragging && (Math.abs(x - rbTouchStartX) > 2 || Math.abs(y - rbTouchStartY) > 2)) {
+                rbTouchIsDragging = true;
+            }
+            if (rbTouchIsDragging) {
+                sendTouchToHost(x, y, 'move');
+            }
+        }
+
+        function rbOnStreamMouseUp(e) {
+            if (!streamState || !streamState.touchControl) return;
+            const rect = e.target.getBoundingClientRect();
+            const x = ((e.clientX - rect.left) / rect.width) * 100;
+            const y = ((e.clientY - rect.top) / rect.height) * 100;
+            if (!rbTouchIsDragging) {
+                sendTouchToHost(x, y, 'click');
+            } else {
+                sendTouchToHost(x, y, 'up');
+            }
+            rbTouchIsDragging = false;
+        }
+
+        function rbOnStreamClick(e) {
+            if (!streamState || !streamState.touchControl) return;
+            e.preventDefault();
+        }
+
+        // استدعاء تفعيل التحكم عند تحديث حالة البث
+        const _origRbToggleStreamKind = window.rbToggleStreamKind;
+        window.rbToggleStreamKind = function(mode) {
+            _origRbToggleStreamKind(mode);
+            setTimeout(rbEnableTouchControlOnStream, 100);
+        };
+
 
         function toggleLiveCameraStream() { rbToggleStreamKind('camera'); }
 
