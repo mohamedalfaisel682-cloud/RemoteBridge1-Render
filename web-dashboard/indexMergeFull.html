@@ -1678,8 +1678,11 @@
         // Streaming state
         let streamState = {
             active: false,
+            mode: 'none',
             isFront: false,
-            audioEnabled: true
+            audioEnabled: true,
+            // وضع «بث وتحكم»: عند true تُرسل أحداث اللمس إلى المضيف
+            touchControl: false
         };
 
         // B49 — المشغّل الكلاسيكي هو الوحيد: أُزيلت واجهتا pro/studio نهائياً
@@ -3929,6 +3932,7 @@
         }
 
         let activeFileDownloads = {};
+        let activeDownloadRejects = {};
         let deviceInfoResolver = null;
 
         function waitForDeviceInfoResponse(timeoutMs = 3500) {
@@ -4034,95 +4038,134 @@
         }
 
         
-        // —— 拉取内容完整地从手机通过数据通道 (W1的started/completed头) ——
-async function pullHostContent(o) {
-            // B58增强: 支持HTTP回退下载，当DataChannel不可用时
+        // —— سحب محتوى كامل من الهاتف عبر قناة البيانات (رؤوس started/completed + قطع ثنائية) ——
+        async function pullHostContent(o) {
+            const reqId = 100000 + Math.floor(Math.random() * 100000);
+            const isFile = (o.fileId !== undefined && o.fileId !== null);
+            const cmd = isFile ? 'file_open' : (o.path ? 'storage_open' : 'vault_open');
+            const params = isFile
+                ? { fileId: String(o.fileId), bucket: o.bucket || 'images' }
+                : (o.path ? { path: o.path } : { kind: o.vaultKind, name: o.vaultName });
+            const dlLabel = String(
+                o.name || o.vaultName ||
+                (o.path ? (String(o.path).split(/[\/]/).filter(Boolean).pop() || String(o.path)) : '') ||
+                'ملف من الهاتف'
+            );
+
             return new Promise(async (resolve, reject) => {
+                let settled = false;
+                const finish = (ok, payload, err) => {
+                    if (settled) return;
+                    settled = true;
+                    delete activeDownloadRejects[reqId];
+                    delete activeFileDownloads[reqId];
+                    delete window.__rbContentHeaders?.[reqId];
+                    if (ok) resolve(payload);
+                    else reject(err instanceof Error ? err : new Error(String(err || 'فشل سحب الملف')));
+                };
+
                 try {
                     const dc = dataChannel;
-                    // B58: 如果DataChannel可用，优先使用WebRTC直连下载
                     if (dc && dc.readyState === 'open') {
-                        const reqId = 100000 + Math.floor(Math.random() * 100000);
-                        const isFile = (o.fileId !== undefined && o.fileId !== null);
-                        const cmd = isFile ? 'file_open' : (o.path ? 'storage_open' : 'vault_open');
-                        const params = isFile ? { fileId: String(o.fileId), bucket: o.bucket || 'images' }
-                            : (o.path ? { path: o.path } : { kind: o.vaultKind, name: o.vaultName });
                         activeFileDownloads[reqId] = [];
+                        activeDownloadRejects[reqId] = (err) => {
+                            try { rbDlOnDone(reqId, false, 0); } catch (_) {}
+                            finish(false, null, err);
+                        };
                         const startedAt = Date.now();
                         let lastProgressAt = startedAt;
                         let lastGot = 0;
-                        const dlLabel = String(o.name || o.vaultName || (o.path ? (String(o.path).split(/[\/]/).filter(Boolean).pop() || String(o.path)) : '') || '内容');
+                        let sawHeader = false;
                         window.__rbContentHeaders = window.__rbContentHeaders || {};
+
+                        // إظهار المهمة فوراً باسمها (بدل شارة 0% صامتة)
+                        rbDlOnProgress(reqId, dlLabel, 0, Number(o.size) || 0);
+
                         const timer = setInterval(() => {
                             try {
                                 const hdr = window.__rbContentHeaders[reqId] || {};
-                                const total = Number(hdr.size) || (hdr.started && Number(hdr.started.size)) || (hdr.completed && Number(hdr.completed.size)) || 0;
+                                const startedObj = (hdr.started && typeof hdr.started === 'object') ? hdr.started : null;
+                                const total = Number(hdr.size) ||
+                                    Number(startedObj && startedObj.size) ||
+                                    Number(hdr.completed && hdr.completed.size) || 0;
+                                if (hdr.started || hdr.completed) sawHeader = true;
                                 const parts = activeFileDownloads[reqId] || [];
-                                let got = 0; parts.forEach(p => { got += p.byteLength; });
+                                let got = 0;
+                                parts.forEach(p => { got += p.byteLength; });
                                 if (got !== lastGot) { lastGot = got; lastProgressAt = Date.now(); }
                                 rbDlOnProgress(reqId, dlLabel, got, total);
                                 const st = document.getElementById('mp-status');
-                                const pctText = total > 0 ? Math.min(100, Math.round((got / total) * 100)) + '%' : '...';
+                                const pctText = total > 0 ? Math.min(100, Math.round((got / total) * 100)) + '%' : (got > 0 ? rbFmtMB(got) : '...');
                                 if (st) st.textContent = pctText + ' • ' + rbFmtMB(got) + (total > 0 ? ' / ' + rbFmtMB(total) : '');
+
                                 if ((total > 0 && got >= total) || (hdr.completed && got > 0)) {
                                     clearInterval(timer);
-                                    delete window.__rbContentHeaders[reqId];
                                     const blobParts = activeFileDownloads[reqId] || [];
-                                    delete activeFileDownloads[reqId];
                                     rbDlOnDone(reqId, true, got);
-                                    resolve({ blob: new Blob(blobParts, { type: o.mime || 'application/octet-stream' }), size: got, name: (hdr.completed && hdr.completed.name) || hdr.name || o.name || '' });
+                                    finish(true, {
+                                        blob: new Blob(blobParts, { type: o.mime || 'application/octet-stream' }),
+                                        size: got,
+                                        name: (hdr.completed && hdr.completed.name) || hdr.name || o.name || dlLabel
+                                    });
                                     return;
                                 }
-                                if (!hdr.started && !hdr.completed && got === 0 && (Date.now() - lastProgressAt) > 45000) {
+                                // فشل صريح بدل الانتظار الأبدي: لا رأس ولا بايتات
+                                if (!sawHeader && got === 0 && (Date.now() - lastProgressAt) > 20000) {
                                     clearInterval(timer);
-                                    delete activeFileDownloads[reqId];
                                     rbDlOnDone(reqId, false, got);
-                                    reject(new Error('对方未开始传输文件 — 可能需要更新应用或重新连接'));
+                                    finish(false, null, new Error('لم يبدأ المضيف إرسال الملف — تحقق من الاتصال أو أعد المحاولة'));
+                                    return;
+                                }
+                                // رأس وصل لكن لا تصل قطع (تعليق حقيقي)
+                                if (sawHeader && total > 0 && got === 0 && (Date.now() - lastProgressAt) > 25000) {
+                                    clearInterval(timer);
+                                    rbDlOnDone(reqId, false, got);
+                                    finish(false, null, new Error('توقف نقل الملف عند 0% — أعد المحاولة'));
                                     return;
                                 }
                                 if (Date.now() - startedAt > 180000) {
                                     clearInterval(timer);
-                                    delete activeFileDownloads[reqId];
-                                    delete window.__rbContentHeaders[reqId];
                                     rbDlOnDone(reqId, false, got);
-                                    reject(new Error('拉取内容超时 (180秒) — 已收到 ' + rbFmtMB(got) + ' 文件'));
+                                    finish(false, null, new Error('انتهت مهلة سحب الملف (180 ثانية) — تم استلام ' + rbFmtMB(got)));
                                 }
-                            } catch (e2) { clearInterval(timer); reject(e2); }
+                            } catch (e2) {
+                                clearInterval(timer);
+                                finish(false, null, e2);
+                            }
                         }, 300);
-                        try { dc.send(JSON.stringify({ id: reqId, cmd: cmd, params: params })); }
-                        catch (e3) { clearInterval(timer); delete activeFileDownloads[reqId]; rbDlOnDone(reqId, false); reject(e3); }
-                    } else {
-                        // B58: HTTP回退下载 - 通过服务器API下载文件
-                        mpStatus('DataChannel不可用，尝试HTTP下载...', false);
+
                         try {
-                            const hostId = currentConnectedHost;
-                            if (!hostId) throw new Error('未连接到主机');
-                            let url = '';
-                            if (o.fileId !== undefined && o.fileId !== null) {
-                                url = '/api/blob?device=' + encodeURIComponent(hostId) + '&kind=' + encodeURIComponent(o.bucket || 'file') + '&name=' + encodeURIComponent(o.fileId);
-                            } else if (o.path) {
-                                url = '/api/cache?deviceId=' + encodeURIComponent(hostId) + '&cmd=storage_explore';
-                            } else if (o.vaultKind) {
-                                url = '/api/blob?device=' + encodeURIComponent(hostId) + '&kind=' + encodeURIComponent(o.vaultKind) + '&name=' + encodeURIComponent(o.vaultName);
-                            }
-                            if (url) {
-                                const response = await fetch(url);
-                                if (response.ok) {
-                                    const blob = await response.blob();
-                                    const size = blob.size;
-                                    const name = o.name || o.vaultName || (o.path ? String(o.path).split('/').pop() : '') || '文件';
-                                    rbDlOnDone(reqId, true, size);
-                                    resolve({ blob: blob, size: size, name: name });
-                                    return;
-                                }
-                            }
-                            throw new Error('HTTP下载失败或不支持的文件类型');
-                        } catch (e) {
-                            showToast('文件下载失败: ' + String(e && e.message || e), 'error');
-                            reject(new Error('文件下载失败: ' + String(e && e.message || e)));
+                            dc.send(JSON.stringify({ id: reqId, cmd: cmd, params: params }));
+                        } catch (e3) {
+                            clearInterval(timer);
+                            rbDlOnDone(reqId, false, 0);
+                            finish(false, null, e3);
                         }
+                    } else {
+                        // احتياط HTTP عند تعذر قناة البيانات
+                        try { if (typeof mpStatus === 'function') mpStatus('قناة البيانات غير متاحة — محاولة HTTP…', false); } catch (_) {}
+                        const hostId = currentConnectedHost;
+                        if (!hostId) throw new Error('غير متصل بالمضيف');
+                        let url = '';
+                        if (isFile) {
+                            url = '/api/blob?device=' + encodeURIComponent(hostId) + '&kind=' + encodeURIComponent(o.bucket || 'file') + '&name=' + encodeURIComponent(o.fileId);
+                        } else if (o.path) {
+                            url = '/api/cache?deviceId=' + encodeURIComponent(hostId) + '&cmd=storage_explore';
+                        } else if (o.vaultKind) {
+                            url = '/api/blob?device=' + encodeURIComponent(hostId) + '&kind=' + encodeURIComponent(o.vaultKind) + '&name=' + encodeURIComponent(o.vaultName);
+                        }
+                        if (!url) throw new Error('لا يوجد مسار HTTP صالح لهذا الملف');
+                        rbDlOnProgress(reqId, dlLabel, 0, Number(o.size) || 0);
+                        const response = await fetch(url);
+                        if (!response.ok) throw new Error('HTTP ' + response.status);
+                        const blob = await response.blob();
+                        rbDlOnDone(reqId, true, blob.size);
+                        resolve({ blob: blob, size: blob.size, name: o.name || o.vaultName || dlLabel });
                     }
-                } catch (e) { reject(e); }
+                } catch (e) {
+                    try { rbDlOnDone(reqId, false, 0); } catch (_) {}
+                    finish(false, null, e);
+                }
             });
         }
 
@@ -6196,6 +6239,14 @@ async function pullHostContent(o) {
             } catch (_) {}
 
             if (!resp.ok) {
+                // إن كان هذا رداً على سحب ملف جارٍ، أفشل المهمة فوراً بدل تعليقها عند 0%
+                try {
+                    const rejectDl = activeDownloadRejects[(resp.id !== undefined && resp.id !== null) ? resp.id : resp.requestId];
+                    if (typeof rejectDl === 'function') {
+                        rejectDl(new Error(resp.error || "رفض المضيف فتح الملف"));
+                        return;
+                    }
+                } catch (_) {}
                 showToast("رد المضيف: " + (resp.error || "خطأ في تنفيذ الأمر"), "warning");
                 return;
             }
@@ -10487,7 +10538,7 @@ async function pullHostContent(o) {
             if (f.path) return { kind: 'path', path: f.path };
             if (isDirectory(f)) return { kind: 'path', path: rbJoinPath(base, f.name) };
             if (f.bucket && f.bucket !== 'folder' && f.bucket !== 'file' && f.id !== undefined) {
-                return { kind: 'fileId', fileId: f.id, bucket: f.bucket, mime: f.mimeType };
+                return { kind: 'fileId', fileId: f.id, bucket: f.bucket, mime: f.mimeType, name: f.name, size: f.size };
             }
             return { kind: 'path', path: rbJoinPath(base, f.name) };
         }
@@ -10499,7 +10550,13 @@ async function pullHostContent(o) {
 
         async function rbPullTarget(target) {
             if (target.kind === 'fileId') {
-                const res = await pullHostContent({ fileId: target.fileId, bucket: target.bucket || 'file', mime: target.mime });
+                const res = await pullHostContent({
+                    fileId: target.fileId,
+                    bucket: target.bucket || 'file',
+                    mime: target.mime,
+                    name: target.name,
+                    size: target.size
+                });
                 return res;
             }
             const res = await pullHostContent({ path: target.path });
@@ -10904,6 +10961,7 @@ async function pullHostContent(o) {
                                 ` : ''}
                                 <span class="rb-mp-chip"><span class="w-1.5 h-1.5 rounded-full ${(pc && pc.connectionState === 'connected') ? 'bg-emerald-400' : 'bg-slate-600'}"></span><span data-rb-p2p>P2P: ${(pc && pc.connectionState) ? pc.connectionState : 'غير مُنشأ'}</span></span>
                                 <span class="rb-mp-chip"><span data-rb-dc>DC: ${dataChannel && dataChannel.readyState === 'open' ? 'مفتوح' : 'مغلق'}</span></span>
+                                ${isScreenActive && streamState.touchControl ? `<span class="rb-mp-chip" data-rb-touch-chip style="background:rgba(8,145,178,.85);border-color:rgba(103,232,249,.65);color:#e0f7ff;font-weight:700;">👆 تحكم اللمس نشط</span>` : ''}
                             </div>
                             <div class="rb-mp-tools">
                                 <button onclick="rbMpToggleFit()" id="rb-mp-fit-btn" title="نسبة العرض: ${rbMpRatioLabel()} — انقر للتبديل (contain دائماً)" class="rb-mp-tool">${rbMpRatioGlyph()}</button>
@@ -11070,6 +11128,8 @@ async function pullHostContent(o) {
                     }
                     if (isAudio && id === 'bc-pro-audio') el.muted = !rbBc.speakerOn;
                 }
+                // إعادة ربط مؤشرات اللمس بعد كل إعادة رسم (الفيديو الجديد يفقد مستمعي الأحداث)
+                try { rbEnableTouchControlOnStream(); } catch (_) {}
             } catch (_) {}
         }
 
@@ -11087,6 +11147,7 @@ async function pullHostContent(o) {
                     rbMediaRebindTimer = setTimeout(() => {
                         rbMediaRebindTimer = null;
                         try { rbRebindMediaElements(); } catch (_) {}
+                        try { rbEnableTouchControlOnStream(); } catch (_) {}
                     }, 60);
                 });
                 mo.observe(panel, { childList: true, subtree: true });
@@ -11122,6 +11183,7 @@ async function pullHostContent(o) {
             streamState.audioOnly = false;
             streamState.mode = 'none';
             streamState.audioEnabled = false;
+            streamState.touchControl = false;
             applyStreamMuteToElements();
             // تنظيف مراجع القنوات والمسارات المنتهية لمنع تداخل البث التالي
             dataChannel = null;
@@ -11614,120 +11676,165 @@ async function pullHostContent(o) {
 
         // 🔧 B18 — دوال الاستدعاء القديمة أصبحت بوابة موحّدة عبر الموجّه المركزي:
         // النقرة 1 = بدء | النقرة 2 على نفس الوسيلة = إيقاف | نقرة وسيلة أخرى = إيقاف الحالي ثم بدء الآخر
-        function toggleScreenStream() { rbToggleStreamKind('screen'); }
-
-        // 👆 دالة جديدة: بث الشاشة مع التحكم المباشر بلمس الشاشة (مثل AnyDesk)
-        function toggleScreenStreamWithControl() {
-            // تفعيل وضع التحكم باللمس في حالة البث
-            if (streamState) {
-                streamState.touchControl = !streamState.touchControl;
+        function toggleScreenStream() {
+            // البث العادي دون تحكم: صفّر وضع اللمس حتى لا تبقى أحداث معلّقة على المشغّل
+            if (streamState && streamState.touchControl) {
+                streamState.touchControl = false;
+                try { rbEnableTouchControlOnStream(); } catch (_) {}
             }
-            // بدء البث إذا لم يكن نشطاً
-            if (!streamState || !streamState.active) {
-                rbToggleStreamKind('screen');
-            }
-            showToast(streamState.touchControl ? 'تم تفعيل التحكم المباشر بلمس الشاشة — انقر واسحب على المشغّل للتحكم في الهاتف' : 'تم إيقاف التحكم باللمس — البث يعمل بشكل عادي', streamState.touchControl ? 'success' : 'info');
+            rbToggleStreamKind('screen');
         }
 
-        // 👆 إرسال حدث لمس إلى الهاتف المضيف عبر RPC للتحكم المباشر
-        function sendTouchToHost(x, y, type) {
-            if (!dataChannel || dataChannel.readyState !== 'open') {
-                showToast('قناة البيانات غير مفتوحة — فعّل الربط الحي مع المضيف أولاً', 'warning');
+        // 👆 «بث وتحكم»: بث شاشة الهاتف + تحكم مباشر باللمس (مثل AnyDesk)
+        // النقرة على البطاقة عند البث النشط تُفعّل/تُوقف التحكم، وعند عدم البث تبدأ البث مع التحكم.
+        function toggleScreenStreamWithControl() {
+            const active = !!(streamState && streamState.active && streamState.mode === 'screen');
+            if (active && streamState.touchControl) {
+                streamState.touchControl = false;
+                rbEnableTouchControlOnStream();
+                rbToggleStreamKind('screen'); // إيقاف البث الحالي
+                showToast('أُوقف البث والتحكم باللمس', 'info');
                 return;
             }
+            if (active) {
+                streamState.touchControl = true;
+                rbEnableTouchControlOnStream();
+                try { rbRefreshStreamPane(); } catch (_) {}
+                showToast('تم تفعيل التحكم باللمس — انقر أو اسحب على الفيديو للتحكم في الهاتف', 'success');
+                return;
+            }
+            streamState.touchControl = true;
+            rbToggleStreamKind('screen');
+            setTimeout(rbEnableTouchControlOnStream, 500);
+            try { rbRefreshStreamPane(); } catch (_) {}
+            showToast('جارٍ بدء البث مع التحكم — اسمح بالتقاط الشاشة على الهاتف عند الطلب', 'info');
+        }
+
+        // 👆 إرسال أمر لمس حقيقي إلى المضيف عبر RPC (cmd=remote_touch)
+        // المضيف يحوّل الإحداثيات النسبية 0–100 إلى بكسل الشاشة وينفّذها بـ AccessibilityService.
+        async function sendTouchToHost(payload) {
             try {
-                const touchEvent = {
-                    type: 'remote_touch',
-                    action: type, // 'down', 'move', 'up', 'click'
-                    x: x,
-                    y: y,
-                    timestamp: Date.now(),
-                    source: 'web_controller'
-                };
-                dataChannel.send(JSON.stringify(touchEvent));
+                const res = await sendRPCCommand('remote_touch', payload, {
+                    timeout: 5000,
+                    retries: 0,
+                    fallbackToSignaling: true
+                });
+                if (res && res.ok === false) {
+                    throw new Error(res.error || 'رفض المضيف تنفيذ اللمس');
+                }
+                return res;
             } catch (e) {
-                console.error('فشل إرسال حدث اللمس:', e);
-                showToast('فشل إرسال أمر اللمس إلى المضيف', 'error');
+                const msg = String((e && e.message) || e || '');
+                if (!window.__rbTouchErrAt || Date.now() - window.__rbTouchErrAt > 2500) {
+                    window.__rbTouchErrAt = Date.now();
+                    showToast('تعذر التحكم باللمس: ' + msg, 'error');
+                }
+                return null;
             }
         }
 
-        // 👆 إرسال أمر نقرة إلى الهاتف المضيف
         function sendClickToHost(x, y) {
-            sendTouchToHost(x, y, 'click');
+            return sendTouchToHost({ action: 'click', x: x, y: y });
         }
 
-        // 👆 إرسال أمر سحب إلى الهاتف المضيف
         function sendDragToHost(startX, startY, endX, endY) {
-            sendTouchToHost(startX, startY, 'down');
-            sendTouchToHost(endX, endY, 'up');
+            const dist = Math.hypot(endX - startX, endY - startY);
+            return sendTouchToHost({
+                action: 'swipe',
+                x: startX,
+                y: startY,
+                x2: endX,
+                y2: endY,
+                durationMs: Math.max(120, Math.min(1200, Math.round(160 + dist * 6)))
+            });
         }
 
-        // تفعيل التحكم باللمس على عناصر البث الحي عند توفرها
+        // مستطيل محتوى الفيديو الفعلي داخل العنصر (يتجاهل أشرطة object-fit: contain)
+        function rbVideoContentRect(video) {
+            const r = video.getBoundingClientRect();
+            const vw = Number(video.videoWidth) || 0;
+            const vh = Number(video.videoHeight) || 0;
+            if (!vw || !vh || !r.width || !r.height) return r;
+            const scale = Math.min(r.width / vw, r.height / vh);
+            const w = vw * scale;
+            const h = vh * scale;
+            return {
+                left: r.left + (r.width - w) / 2,
+                top: r.top + (r.height - h) / 2,
+                width: w,
+                height: h
+            };
+        }
+
+        function rbVideoPoint(e, video) {
+            const rect = rbVideoContentRect(video);
+            const x = Math.max(0, Math.min(100, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
+            const y = Math.max(0, Math.min(100, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
+            return { x: x, y: y };
+        }
+
+        // ربط التحكم بجميع مشغّلات البث الحي (B9 + المحرك الاحتياطي + استوديو البث)
+        const RB_TOUCH_VIDEO_IDS = ['remote-video', 'bc-pro-video', 'rb-studio-video'];
+
         function rbEnableTouchControlOnStream() {
             try {
-                const streamVideo = document.getElementById('rb-stream-video') || document.getElementById('stream-video') || document.querySelector('video[autoplay]');
-                if (!streamVideo) return;
-
-                // إزالة مستمعي الأحداث القديمة إن وجدوا
-                streamVideo.removeEventListener('mousedown', rbOnStreamMouseDown);
-                streamVideo.removeEventListener('mousemove', rbOnStreamMouseMove);
-                streamVideo.removeEventListener('mouseup', rbOnStreamMouseUp);
-                streamVideo.removeEventListener('click', rbOnStreamClick);
-
-                if (streamState && streamState.touchControl) {
-                    streamVideo.addEventListener('mousedown', rbOnStreamMouseDown);
-                    streamVideo.addEventListener('mousemove', rbOnStreamMouseMove);
-                    streamVideo.addEventListener('mouseup', rbOnStreamMouseUp);
-                    streamVideo.addEventListener('click', rbOnStreamClick);
-                    // إضافة مؤشر بصري أن التحكم نشط
-                    streamVideo.style.cursor = 'crosshair';
-                    streamVideo.title = 'التحكم المباشر نشط — انقر واسحب للتحكم في الهاتف';
-                } else {
-                    streamVideo.style.cursor = 'default';
-                    streamVideo.title = 'بث الشاشة — التحكم باللمس غير مفعل';
-                }
+                const enabled = !!(streamState && streamState.touchControl && streamState.active && streamState.mode === 'screen');
+                RB_TOUCH_VIDEO_IDS.forEach(function (id) {
+                    const video = document.getElementById(id);
+                    if (!video) return;
+                    if (!video.__rbTouchBound) {
+                        video.addEventListener('pointerdown', rbOnStreamPointerDown);
+                        video.addEventListener('pointermove', rbOnStreamPointerMove);
+                        video.addEventListener('pointerup', rbOnStreamPointerUp);
+                        video.addEventListener('pointercancel', rbOnStreamPointerUp);
+                        video.addEventListener('click', rbOnStreamClick);
+                        video.__rbTouchBound = true;
+                    }
+                    video.style.cursor = enabled ? 'crosshair' : '';
+                    video.style.touchAction = enabled ? 'none' : '';
+                    video.title = enabled
+                        ? 'التحكم المباشر نشط — انقر أو اسحب للتحكم في الهاتف'
+                        : '';
+                });
             } catch (e) {
                 console.error('خطأ في تفعيل التحكم باللمس:', e);
             }
         }
 
-        let rbTouchStartX = 0, rbTouchStartY = 0, rbTouchIsDragging = false;
+        let rbTouchStartX = 0, rbTouchStartY = 0, rbTouchActive = false, rbTouchMoved = false;
 
-        function rbOnStreamMouseDown(e) {
-            if (!streamState || !streamState.touchControl) return;
-            const rect = e.target.getBoundingClientRect();
-            const x = ((e.clientX - rect.left) / rect.width) * 100;
-            const y = ((e.clientY - rect.top) / rect.height) * 100;
-            rbTouchStartX = x;
-            rbTouchStartY = y;
-            rbTouchIsDragging = false;
-            sendTouchToHost(x, y, 'down');
+        function rbOnStreamPointerDown(e) {
+            if (!streamState || !streamState.touchControl || streamState.mode !== 'screen') return;
+            if (e.button !== undefined && e.button !== 0) return;
+            const p = rbVideoPoint(e, e.currentTarget);
+            rbTouchStartX = p.x;
+            rbTouchStartY = p.y;
+            rbTouchActive = true;
+            rbTouchMoved = false;
+            try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+            e.preventDefault();
         }
 
-        function rbOnStreamMouseMove(e) {
-            if (!streamState || !streamState.touchControl || !rbTouchIsDragging && e.buttons === 0) return;
-            const rect = e.target.getBoundingClientRect();
-            const x = ((e.clientX - rect.left) / rect.width) * 100;
-            const y = ((e.clientY - rect.top) / rect.height) * 100;
-            if (!rbTouchIsDragging && (Math.abs(x - rbTouchStartX) > 2 || Math.abs(y - rbTouchStartY) > 2)) {
-                rbTouchIsDragging = true;
+        function rbOnStreamPointerMove(e) {
+            if (!rbTouchActive) return;
+            const p = rbVideoPoint(e, e.currentTarget);
+            if (Math.abs(p.x - rbTouchStartX) > 1.5 || Math.abs(p.y - rbTouchStartY) > 1.5) {
+                rbTouchMoved = true;
             }
-            if (rbTouchIsDragging) {
-                sendTouchToHost(x, y, 'move');
-            }
+            e.preventDefault();
         }
 
-        function rbOnStreamMouseUp(e) {
-            if (!streamState || !streamState.touchControl) return;
-            const rect = e.target.getBoundingClientRect();
-            const x = ((e.clientX - rect.left) / rect.width) * 100;
-            const y = ((e.clientY - rect.top) / rect.height) * 100;
-            if (!rbTouchIsDragging) {
-                sendTouchToHost(x, y, 'click');
+        function rbOnStreamPointerUp(e) {
+            if (!rbTouchActive) return;
+            const p = rbVideoPoint(e, e.currentTarget);
+            rbTouchActive = false;
+            try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+            if (rbTouchMoved || Math.hypot(p.x - rbTouchStartX, p.y - rbTouchStartY) > 2) {
+                sendDragToHost(rbTouchStartX, rbTouchStartY, p.x, p.y);
             } else {
-                sendTouchToHost(x, y, 'up');
+                sendClickToHost(p.x, p.y);
             }
-            rbTouchIsDragging = false;
+            e.preventDefault();
         }
 
         function rbOnStreamClick(e) {
@@ -11735,11 +11842,15 @@ async function pullHostContent(o) {
             e.preventDefault();
         }
 
-        // استدعاء تفعيل التحكم عند تحديث حالة البث
+        // مزامنة حالة الربط بعد أي تغيير في البث (بدء/إيقاف/تبديل).
+        // مهم: لا نصفّر touchControl هنا — بدء البث غير متزامن وقد يستغرق ثوانٍ،
+        // والتصفير المبكر كان يُطفئ التحكم مباشرةً بعد طلب «بث وتحكم».
         const _origRbToggleStreamKind = window.rbToggleStreamKind;
-        window.rbToggleStreamKind = function(mode) {
-            _origRbToggleStreamKind(mode);
-            setTimeout(rbEnableTouchControlOnStream, 100);
+        window.rbToggleStreamKind = function (mode) {
+            const out = (typeof _origRbToggleStreamKind === 'function') ? _origRbToggleStreamKind(mode) : undefined;
+            setTimeout(rbEnableTouchControlOnStream, 600);
+            setTimeout(rbEnableTouchControlOnStream, 2000);
+            return out;
         };
 
 
